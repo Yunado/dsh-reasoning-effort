@@ -1,0 +1,785 @@
+diff --git a/packages/compaction/compaction-basic/README.md b/packages/compaction/compaction-basic/README.md
+index 82df7b7e39..393e482b8e 100644
+--- a/packages/compaction/compaction-basic/README.md
++++ b/packages/compaction/compaction-basic/README.md
+@@ -15,7 +15,7 @@ This backend owns the compaction policy:
+ - **Model-free pruning** — after pressure or canonical overflow qualifies, the optional [`ctx.toolResultPruner`](../compaction-tool-result-pruner/README.md) service rewrites oversized tool results before range selection. Compact-basic remeasures through `ctx.tokenMeter`, skips summarization when pressure becomes safe, and otherwise summarizes the pruned surface. Below-pressure step checks never prune.
+ - **Retention** — compact the oldest whole surface units while preserving a recent tail and balanced tool-call/result cuts through the [`dsh-compaction` boundary helpers](../compaction/README.md#tool-pairing-boundaries). Turn boundaries do not protect old steps inside a runaway turn. An open indivisible tail declines until it closes. The optional pruner can repair an oversized closed tool unit when its text-bearing result is the removable bulk; indivisible non-tool units and non-prunable tool remainders remain out of scope.
+ - **Convergence** — retry head-checkpoint compaction up to `compactionRetries`; reject a summary that does not shrink its source, and throw if retries cannot return below threshold.
+-- **Summarization** — a direct `llm/stream` call uses the configured provider/model pair and cap, falling back to the latest logged request target and then the agent target, without running the loop-only `agent/request` extension point. The call replays the conversation's own system prompt, tools, and shadowed-region messages verbatim, including image references, and appends the compaction instruction as the final user message, so it reuses the provider's warm prefix cache instead of invalidating it. The selected adapter must resolve or explicitly reject those images. It sets `GenerateOptions.purpose` to `compaction`, which adapters may forward as request attribution (the DeepSeek adapter sends `x-deepseek-harness-compact: 1`) without touching the model-visible body. Only returned text enters the checkpoint, excluding reasoning and tool calls that would leak private reasoning or create an orphaned call; image output fails with `UNSUPPORTED_CONTENT` rather than disappearing.
++- **Summarization** — a direct `llm/stream` call uses the configured provider/model pair and cap, falling back to the latest logged request target and then the agent target, without running the loop-only `agent/request` extension point. The call replays the conversation's own system prompt, tools, and shadowed-region messages after the configured input reductions — image blocks reduced to text placeholders by default, older assistant reasoning dropped, and oversized tool results capped — then appends the compaction instruction as the final user message, so the unchanged prefix reuses the provider's warm cache. With `summarizeImages: 'keep'` the selected adapter must resolve or explicitly reject the replayed images. It sets `GenerateOptions.purpose` to `compaction`, which adapters may forward as request attribution (the DeepSeek adapter sends `x-deepseek-harness-compact: 1`) without touching the model-visible body. Only returned text enters the checkpoint, excluding reasoning and tool calls that would leak private reasoning or create an orphaned call; image output fails with `UNSUPPORTED_CONTENT` rather than disappearing.
+ - **Framing** — the replacement user message marks established checkpoint context with `<compacted-summary>` tags. The raw summary remains on the `compaction/summary` event, and later automatic cycles merge the prior checkpoint.
+ - **Lifecycle** — all entry points share one bracket-first region transaction. It validates the range and live lock, appends `compaction/start` synchronously, prepares and awaits the summary, revalidates, appends `compaction/summary` plus the replacement, and makes exactly one closing attempt. Automatic and explicit-region calls require a numeric open-turn owner and whole-surface stability; the serial `agent/pre-step` listener checks pressure before request derivation, while canonical provider overflow enters through `agent/request-error` and authorizes retry only after durable surface progress. `compactNow()` reserves idle admission, uses `turn: null`, accepts append-only context outside its selected span, flushes every closed attempt, and releases admission in `finally`.
+ - **Overflow recovery** — provider-confirmed overflow needs no capacity metadata: it bypasses normal pressure and retention, prunes, then attempts one maximal balanced head reduction while leaving the newest indivisible unit. Retry is authorized whenever `surface.replaceGeneration` advances, including when pruning lands before later summary work throws. No replacement, an exhausted target-specific cap, cancellation, or an unknown/noncanonical error preserves the original provider failure.
+@@ -35,6 +35,9 @@ Every setting is optional. Top-level policy fields are defaults for every routed
+ | `summarizationProvider` | no (default `''`) | Set together with `summarizationModel`; an empty pair resolves the latest logged request target, then the `AgentOptions` pair. |
+ | `summarizationModel` | no (default `''`) | Set together with `summarizationProvider`; an empty pair resolves the latest logged request target, then the `AgentOptions` pair. |
+ | `maxTokens` | no (default `8192`) | Provider generation cap for the summarization call; may include reasoning tokens. |
++| `summarizeImages` | no (default `'strip'`) | Whether the summarizer replays image blocks as image content (`'keep'`) or reduces them to text placeholders (`'strip'`). |
++| `summarizeReasoningKeepTurns` | no (default `5`) | Assistant turns at the region tail whose reasoning blocks the summarizer keeps; older reasoning is stripped from the replay before the call. `0` strips all. |
++| `summarizeToolResultMaxChars` | no (default `2000`) | Per-tool-result character cap in the replay; larger results are elided with a `… [N more chars elided]` marker. `0` disables. |
+ | `compactionRetries` | no (default `1`) | Extra attempts after the first when pressure remains above threshold. |
+ | `maxOverflowRetries` | no (default `1`) | Maximum retries after canonical context-window overflow; `0` disables recovery only. |
+ | `modelPolicies` | no (default `[]`) | Exact `{ provider, model, ...partialPolicy }` overrides; matching uses both fields and does not depend on `listModels()`. |
+@@ -106,7 +109,7 @@ Replacing rather than append-only. Each checkpoint invalidates reuse from the fi
+ 
+ #### What the model sees
+ 
+-The summarization model receives the conversation replayed verbatim — the same system prompt, tool schemas, and messages the last routed request sent for the shadowed region — followed by one final user message: the compaction instruction below. The conversation model never sees this private request or its reasoning; only returned text is stored.
++The summarization model receives the conversation for the shadowed region — the same system prompt, tool schemas, and messages the last routed request sent — after the configured input reductions: image blocks are reduced to text placeholders by default, assistant reasoning is dropped except the most recent `summarizeReasoningKeepTurns` turns, and each tool result is capped at `summarizeToolResultMaxChars` characters. The compaction instruction below is then appended as the final user message. The conversation model never sees this private request or its reasoning; only the returned text is stored.
+ 
+ ##### Compaction instruction (final user message)
+ 
+@@ -149,11 +152,11 @@ Rules:
+ 
+ #### Token effect
+ 
+-This is a separate model call: the replayed conversation prefix plus the fixed instruction as input, with `maxTokens`-capped output. Convergence retries can pay this cost more than once.
++This is a separate model call: the replayed conversation prefix, after the input reductions, plus the fixed instruction as input, with `maxTokens`-capped output. The reductions keep the prefill bounded on slow local models; an un-reduced replay of a reasoning- or tool-result-heavy region can idle out under the stream watchdog. Convergence retries can pay this cost more than once.
+ 
+ #### KV Cache effect
+ 
+-The replayed system prompt, tools, and shadowed-region messages match the conversation's last routed request byte-for-byte, so the provider's warm prefix cache is reused up to the trailing instruction; only that instruction, and the summary output, is uncached. Routing the summarizer to a different provider/model, or compacting a non-head range, forgoes this reuse.
++Where no input reduction fires, the replayed system prompt, tools, and shadowed-region messages match the conversation's last routed request byte-for-byte, so the provider's warm prefix cache is reused up to the trailing instruction; only that instruction, and the summary output, is uncached. Any reduction — a stripped image, a dropped reasoning block, or a capped tool result — breaks byte-for-byte reuse from its first token, and routing the summarizer to a different provider/model, or compacting a non-head range, forgoes reuse entirely.
+ 
+ ## Known Limitations and Deferred Work
+ 
+diff --git a/packages/compaction/compaction-basic/README.zh.md b/packages/compaction/compaction-basic/README.zh.md
+index d79ea39ad8..f98563c2f3 100644
+--- a/packages/compaction/compaction-basic/README.zh.md
++++ b/packages/compaction/compaction-basic/README.zh.md
+@@ -15,7 +15,7 @@
+ - **不依赖模型的剪枝**：在压力或规范溢出符合条件后，可选的 [`ctx.toolResultPruner`](../compaction-tool-result-pruner/README.zh.md) 服务会在选择范围之前改写超大工具结果。Compact-basic 通过 `ctx.tokenMeter` 重新测量；如果压力已回到安全范围，就跳过摘要，否则对已剪枝的表层进行摘要。低于压力的步骤检查绝不剪枝。
+ - **保留**：压缩最旧的完整表层单元，同时保留近期尾部，并通过 [`dsh-compaction` 边界 helper](../compaction/README.zh.md#tool-pairing-boundaries) 将切分点调整到工具调用／结果配对平衡的位置。轮次边界不会保护失控轮次内的旧步骤。尚未闭合且不可分的尾部会在闭合前拒绝压缩。当闭合的超大工具单元以文本型结果为可移除主体时，可选 pruner 可以修复它；不可分的非工具单元与不可剪枝的工具剩余部分不在范围内。
+ - **收敛**：最多按 `compactionRetries` 重试头部检查点压缩；拒绝不能缩小源内容的摘要，如果重试仍无法回到阈值以下，则抛出异常。
+-- **摘要**：直接 `llm/stream` 调用使用已配置的提供方／模型对与上限，回退到最新已记录请求目标，然后再回退到 agent（智能体）目标，而不运行仅用于 agent loop 的 `agent/request` 扩展点。该调用会逐字回放会话自身的系统提示词、工具与已遮蔽区域消息（包括图片引用），并将压缩指令作为最后一条 user 消息追加，从而复用提供方的热前缀 cache，而非使它失效。所选适配器必须解析或明确拒绝这些图片。它将 `GenerateOptions.purpose` 设为 `compaction`，适配器可将其作为请求归因转发（DeepSeek 适配器发送 `x-deepseek-harness-compact: 1`），但不会触碰模型可见的请求体。只有返回的文本会进入检查点；推理（reasoning）和工具调用都会被排除，以免泄露私有推理或产生遗留调用；图片输出会以 `UNSUPPORTED_CONTENT` 失败，而不是消失。
++- **摘要**：直接 `llm/stream` 调用使用已配置的提供方／模型对与上限，回退到最新已记录请求目标，然后再回退到 agent（智能体）目标，而不运行仅用于 agent loop 的 `agent/request` 扩展点。该调用会在配置输入缩减（默认把图像块降级为文本占位符、丢弃较早的助手推理、截断超大的工具结果）之后回放会话自身的系统提示词、工具与已遮蔽区域消息，然后把压缩指令作为最后一条 user 消息追加，因此未改动的部分会复用提供方的热前缀 cache。当 `summarizeImages: 'keep'` 时，所选适配器必须解析或明确拒绝回放的图片。它将 `GenerateOptions.purpose` 设为 `compaction`，适配器可将其作为请求归因转发（DeepSeek 适配器发送 `x-deepseek-harness-compact: 1`），但不会触碰模型可见的请求体。只有返回的文本会进入检查点；推理（reasoning）和工具调用都会被排除，以免泄露私有推理或产生遗留调用；图片输出会以 `UNSUPPORTED_CONTENT` 失败，而不是消失。
+ - **框定**：替换 user 消息使用 `<compacted-summary>` 标签标记已建立的检查点上下文。原始摘要保留在 `compaction/summary` 事件上，后续自动周期会合并之前的检查点。
+ - **生命周期**：所有入口点共享一个先记录标记的区域事务。它会验证范围与活动锁，同步追加 `compaction/start`，准备并等待摘要，重新验证，再追加 `compaction/summary` 和替换，最后恰好进行一次闭合尝试。自动调用和显式范围调用要求数字标识的开放轮次归属，并要求整个表层保持稳定；串行 `agent/pre-step` listener 会在派生请求之前检查压力，而规范提供方溢出则经由 `agent/request-error` 进入，并且只在表层取得持久进展后才允许重试。`compactNow()` 会预留空闲接纳，使用 `turn: null`，允许所选 span 之外追加仅追加上下文，flush 每次已闭合尝试，并在 `finally` 中释放接纳预留。
+ - **溢出恢复**：提供方已确认的溢出不需容量元数据。它会绕过常规压力与保留，执行剪枝，再尝试一次最大平衡头部缩减，并留下最新不可分单元。只要 `surface.replaceGeneration` 前进，就允许重试，包括剪枝在后续摘要工作抛出异常前已落地的情况。如果没有替换、目标特定上限已耗尽、已取消，或遇到未知／非规范错误，则保留原始提供方失败。
+@@ -35,6 +35,9 @@
+ | `summarizationProvider` | 否（默认 `''`） | 与 `summarizationModel` 一起设置；空对会解析为最新已记录请求目标，再回退到 `AgentOptions` 对。 |
+ | `summarizationModel` | 否（默认 `''`） | 与 `summarizationProvider` 一起设置；空对会解析为最新已记录请求目标，再回退到 `AgentOptions` 对。 |
+ | `maxTokens` | 否（默认 `8192`） | 摘要调用的提供方生成上限；可包含推理 token。 |
++| `summarizeImages` | 否（默认 `'strip'`） | 摘要器是把图像块按图像内容回放（`'keep'`），还是降级为文本占位符（`'strip'`）。 |
++| `summarizeReasoningKeepTurns` | 否（默认 `5`） | 摘要器保留区域尾部多少个助手 turn 的推理块；更早的推理在调用前从回放中剥离。`0` 剥离全部。 |
++| `summarizeToolResultMaxChars` | 否（默认 `2000`） | 回放中每个工具结果字符上限；超出的结果以 `… [N more chars elided]` 标记截断。`0` 禁用。 |
+ | `compactionRetries` | 否（默认 `1`） | 压力仍高于阈值时，在首次尝试后进行的额外尝试次数。 |
+ | `maxOverflowRetries` | 否（默认 `1`） | 规范上下文窗口溢出后的最大重试次数；`0` 只禁用恢复。 |
+ | `modelPolicies` | 否（默认 `[]`） | 精确的 `{ provider, model, ...partialPolicy }` 覆盖；匹配使用两个字段，不依赖 `listModels()`。 |
+@@ -106,7 +109,7 @@ This is an automatically generated checkpoint condensing an earlier span of the
+ 
+ #### 模型看到的内容
+ 
+-摘要模型会接收逐字回放的会话：与上次已路由请求为已遮蔽区域发送的相同系统提示词、工具 schema 与消息，后面跟随一条最终 user 消息，即下方压缩指令。会话模型绝不会看到该私有请求或其推理；只有返回文本会被存储。
++摘要模型会接收已遮蔽区域的会话——与上次已路由请求发送的相同系统提示词、工具 schema 与消息——在应用配置的输入缩减之后：图像块默认降级为文本占位符，助手推理只保留最近 `summarizeReasoningKeepTurns` 个 turn，每个工具结果被截断到 `summarizeToolResultMaxChars` 个字符。然后把下方压缩指令作为最后一条 user 消息追加。会话模型绝不会看到该私有请求或其推理；只有返回文本会被存储。
+ 
+ ##### 压缩指令（最终 user 消息）
+ 
+@@ -149,11 +152,11 @@ Rules:
+ 
+ #### Token 影响
+ 
+-这是一次独立模型调用：输入是已回放会话前缀加固定指令，输出受 `maxTokens` 限制。收敛重试可能多次支付这项成本。
++这是一次独立模型调用：输入是输入缩减后的已回放会话前缀加固定指令，输出受 `maxTokens` 限制。输入缩减在缓慢的本地模型上把 prefill 控制在有界范围内；未缩减的重放（推理或工具结果密集的区域）可能在流式看门狗下空转超时。收敛重试可能多次支付这项成本。
+ 
+ #### KV Cache 影响
+ 
+-已回放系统提示词、工具与已遮蔽区域消息与会话最后一个已路由请求逐字匹配，因此提供方的热前缀 cache 可复用至尾随指令之前；只有该指令与摘要输出未缓存。将摘要器路由到不同提供方／模型，或压缩非头部范围，都会放弃该复用。
++在没有输入缩减生效的情况下，已回放系统提示词、工具与已遮蔽区域消息与会话最后一个已路由请求逐字匹配，因此提供方的热前缀 cache 可复用至尾随指令之前；只有该指令与摘要输出未缓存。任何缩减——被剥离的图像、被丢弃的推理块、或被截断的工具结果——都会从它的首个 token 起破坏逐字复用；将摘要器路由到不同提供方／模型，或压缩非头部范围，则完全放弃复用。
+ 
+ ## 已知限制与暂缓事项
+ 
+diff --git a/packages/compaction/compaction-basic/src/config.ts b/packages/compaction/compaction-basic/src/config.ts
+index 1c9c428c1f..6e250bd224 100644
+--- a/packages/compaction/compaction-basic/src/config.ts
++++ b/packages/compaction/compaction-basic/src/config.ts
+@@ -22,6 +22,12 @@ const DEFAULT_THRESHOLD_RATIO = 0.8
+ /** Default verbatim-tail fraction for every routed model. */
+ const DEFAULT_RETAIN_RATIO = 0.16
+ 
++/** Default assistant turns at the region tail whose reasoning the summarizer keeps. */
++const DEFAULT_SUMMARIZE_REASONING_KEEP_TURNS = 5
++
++/** Default per-tool-result character cap the summarizer sends to the model. */
++const DEFAULT_SUMMARIZE_TOOL_RESULT_MAX_CHARS = 2000
++
+ /** Fields shared by top-level defaults and exact-target overrides. */
+ const POLICY_CONFIG_KEYS = [
+   'thresholdRatio',
+@@ -30,6 +36,9 @@ const POLICY_CONFIG_KEYS = [
+   'summarizationProvider',
+   'summarizationModel',
+   'maxTokens',
++  'summarizeImages',
++  'summarizeReasoningKeepTurns',
++  'summarizeToolResultMaxChars',
+   'compactionRetries',
+   'maxOverflowRetries',
+ ] as const
+@@ -89,6 +98,9 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
+     summarizationProvider: config.summarizationProvider ?? '',
+     summarizationModel: config.summarizationModel ?? '',
+     maxTokens: config.maxTokens ?? 8192,
++    summarizeImages: config.summarizeImages ?? 'strip',
++    summarizeReasoningKeepTurns: config.summarizeReasoningKeepTurns ?? DEFAULT_SUMMARIZE_REASONING_KEEP_TURNS,
++    summarizeToolResultMaxChars: config.summarizeToolResultMaxChars ?? DEFAULT_SUMMARIZE_TOOL_RESULT_MAX_CHARS,
+     compactionRetries: config.compactionRetries ?? 1,
+     maxOverflowRetries: config.maxOverflowRetries ?? 1,
+     modelPolicies,
+@@ -119,6 +131,9 @@ export function resolveTargetPolicy(
+     summarizationProvider: override?.summarizationProvider ?? config.summarizationProvider,
+     summarizationModel: override?.summarizationModel ?? config.summarizationModel,
+     maxTokens: override?.maxTokens ?? config.maxTokens,
++    summarizeImages: override?.summarizeImages ?? config.summarizeImages,
++    summarizeReasoningKeepTurns: override?.summarizeReasoningKeepTurns ?? config.summarizeReasoningKeepTurns,
++    summarizeToolResultMaxChars: override?.summarizeToolResultMaxChars ?? config.summarizeToolResultMaxChars,
+     compactionRetries: override?.compactionRetries ?? config.compactionRetries,
+     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
+   })
+@@ -160,6 +175,9 @@ export function resolveCompactSpec(
+     retainTokens,
+     summarizationProvider: policy.summarizationProvider,
+     summarizationModel: policy.summarizationModel,
++    summarizeImages: policy.summarizeImages,
++    summarizeReasoningKeepTurns: policy.summarizeReasoningKeepTurns,
++    summarizeToolResultMaxChars: policy.summarizeToolResultMaxChars,
+     maxTokens: policy.maxTokens,
+     compactionRetries: policy.compactionRetries,
+     maxOverflowRetries: policy.maxOverflowRetries,
+@@ -241,6 +259,16 @@ function validatePolicy(
+     throw new Error(`${name}: retainRatio and retainTokens are mutually exclusive`)
+   }
+   if (maxTokens !== undefined) assertPositiveInteger(`${name}.maxTokens`, maxTokens)
++  if (config.summarizeImages !== undefined
++    && config.summarizeImages !== 'strip' && config.summarizeImages !== 'keep') {
++    throw new Error(`${name}.summarizeImages must be 'strip' or 'keep'`)
++  }
++  if (config.summarizeReasoningKeepTurns !== undefined) {
++    assertNonNegativeInteger(`${name}.summarizeReasoningKeepTurns`, config.summarizeReasoningKeepTurns)
++  }
++  if (config.summarizeToolResultMaxChars !== undefined) {
++    assertNonNegativeInteger(`${name}.summarizeToolResultMaxChars`, config.summarizeToolResultMaxChars)
++  }
+   if (compactionRetries !== undefined) {
+     assertNonNegativeInteger(`${name}.compactionRetries`, compactionRetries)
+   }
+diff --git a/packages/compaction/compaction-basic/src/index.ts b/packages/compaction/compaction-basic/src/index.ts
+index 9a5dcca2e1..d29557b63d 100644
+--- a/packages/compaction/compaction-basic/src/index.ts
++++ b/packages/compaction/compaction-basic/src/index.ts
+@@ -76,6 +76,9 @@ const retainTokensSchema = z.number().step(1).min(0)
+ const summarizationProviderSchema = z.string()
+ const summarizationModelSchema = z.string()
+ const maxTokensSchema = z.number().step(1).min(1)
++const summarizeImagesSchema = z.union(['strip', 'keep'] as const)
++const summarizeReasoningKeepTurnsSchema = z.number().step(1).min(0)
++const summarizeToolResultMaxCharsSchema = z.number().step(1).min(0)
+ const compactionRetriesSchema = z.number().step(1).min(0)
+ const maxOverflowRetriesSchema = z.number().step(1).min(0)
+ 
+@@ -88,6 +91,9 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
+   summarizationProvider: summarizationProviderSchema,
+   summarizationModel: summarizationModelSchema,
+   maxTokens: maxTokensSchema,
++  summarizeImages: summarizeImagesSchema,
++  summarizeReasoningKeepTurns: summarizeReasoningKeepTurnsSchema,
++  summarizeToolResultMaxChars: summarizeToolResultMaxCharsSchema,
+   compactionRetries: compactionRetriesSchema,
+   maxOverflowRetries: maxOverflowRetriesSchema,
+ })
+@@ -110,6 +116,9 @@ export class BasicCompactionEngine extends CompactionEngine {
+     summarizationProvider: summarizationProviderSchema,
+     summarizationModel: summarizationModelSchema,
+     maxTokens: maxTokensSchema,
++    summarizeImages: summarizeImagesSchema,
++    summarizeReasoningKeepTurns: summarizeReasoningKeepTurnsSchema,
++    summarizeToolResultMaxChars: summarizeToolResultMaxCharsSchema,
+     compactionRetries: compactionRetriesSchema,
+     maxOverflowRetries: maxOverflowRetriesSchema,
+     modelPolicies: z.array(modelPolicy),
+diff --git a/packages/compaction/compaction-basic/src/summarizer.ts b/packages/compaction/compaction-basic/src/summarizer.ts
+index e77d9ec0a0..4d10c1d8f1 100644
+--- a/packages/compaction/compaction-basic/src/summarizer.ts
++++ b/packages/compaction/compaction-basic/src/summarizer.ts
+@@ -5,9 +5,9 @@
+  */
+ 
+ import type { Context } from '@deepseek-ai/cordis'
+-import { contentHasImage, createUserMessage, BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
++import { contentHasImage, createUserMessage, BlockAssembler, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+ import type {
+-  ContentBlock, FinishReason, GenerateOptions, Message, TokenUsage, ToolSchema,
++  ContentBlock, FinishReason, GenerateOptions, ImageBlock, Message, TextBlock, TokenUsage, ToolSchema,
+ } from '@deepseek-ai/dsh-llm'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ 
+@@ -15,6 +15,12 @@ interface SummaryConfig {
+   readonly summarizationProvider: string
+   readonly summarizationModel: string
+   readonly maxTokens: number
++  /** `'strip'` reduces image blocks to text placeholders; `'keep'` replays them as image content. */
++  readonly summarizeImages: 'strip' | 'keep'
++  /** Assistant turns at the region tail whose reasoning blocks are kept; older reasoning is stripped. `0` strips all. */
++  readonly summarizeReasoningKeepTurns: number
++  /** Per-tool-result character cap; larger results are elided. `0` disables. */
++  readonly summarizeToolResultMaxChars: number
+ }
+ 
+ /** Tags wrapping the structured summary inside the landed checkpoint node. */
+@@ -144,7 +150,15 @@ export async function summarizeWithLlm(
+ 
+   const assembler = new BlockAssembler()
+   const messages: Message[] = [
+-    ...input.messages,
++    // Prepare the region for the auxiliary prefill. Images are stripped by
++    // default (a summarizer prefill of image blocks drags the vision CLIP pass
++    // and thousands of image tokens into one call, which idles out under the
++    // stream watchdog); old reasoning is dropped (the region is mostly the
++    // model's own thinking, which alone can exceed a slow local model's prefill
++    // window); and oversized tool results are elided (Pi's practice). The last
++    // few assistant turns keep their reasoning so the checkpoint can quote the
++    // model's recent intent verbatim.
++    ...prepareMessagesForSummary(input.messages, config),
+     createUserMessage({
+       content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
+       source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
+@@ -153,6 +167,13 @@ export async function summarizeWithLlm(
+   const options: GenerateOptions = {
+     provider: target.provider,
+     model: target.model,
++    // Thinking off for the auxiliary call: inheriting the conversation's
++    // medium/high budget spends most of the fixed output cap on reasoning and
++    // truncates the checkpoint ("incomplete checkpoint"). Off (supported,
++    // sends nothing) gives the whole cap to the summary text and keeps the
++    // mechanical extraction fast. History thinking is already preserved via
++    // --reasoning-preserve, so the summarizer reads it as free material.
++    reasoningEffort: ReasoningEffortId('off'),
+     messages,
+     ...input.system === undefined ? {} : { system: input.system },
+     ...input.tools === undefined ? {} : { tools: [...input.tools] },
+@@ -213,6 +234,109 @@ function finishError(finish: FinishReason): Error | undefined {
+   }
+ }
+ 
++/** Replace one image block with a terse text placeholder naming the file and dimensions. */
++function imagePlaceholder(block: ImageBlock): TextBlock {
++  const { name, mediaType, width, height } = block.attachment
++  return { type: 'text', text: `[image: ${name ?? mediaType} ${width}x${height}]` }
++}
++
++/** Recursively replace image blocks, including images nested inside tool results. */
++function replaceImageBlocks(blocks: readonly ContentBlock[]): ContentBlock[] {
++  return blocks.map((block): ContentBlock => {
++    if (block.type === 'image') return imagePlaceholder(block)
++    if (block.type === 'tool-result') return { ...block, content: replaceImageBlocks(block.content) }
++    return block
++  })
++}
++
++/**
++ * Map each message to a copy whose content has image blocks reduced to text
++ * placeholders, so the summarizer prefill and the vision model's CLIP pass
++ * cost only text tokens. Real images stay in the conversation.
++ * @param messages - the replayed region to condense.
++ * @returns a new message array with every image block replaced by a text placeholder.
++ */
++function stripImageBlocks(messages: readonly Message[]): Message[] {
++  return messages.map(message => ({ ...message, content: replaceImageBlocks(message.content) }))
++}
++
++/**
++ * Prepare the replayed region for the auxiliary summarizer prefill by applying
++ * the configured reductions in order: keep recent reasoning, strip images, and
++ * cap tool results. Each reduction shrinks the prompt without touching the real
++ * conversation, so the slow prefill (the failure that idles out under the
++ * stream watchdog) stays bounded.
++ * @param messages - the replayed region to condense.
++ * @param config - resolved summarizer policy.
++ * @returns a new message array ready for the summarizer prompt.
++ */
++function prepareMessagesForSummary(messages: readonly Message[], config: SummaryConfig): Message[] {
++  let prepared = keepRecentReasoning(messages, config.summarizeReasoningKeepTurns)
++  if (config.summarizeImages === 'strip') prepared = stripImageBlocks(prepared)
++  if (config.summarizeToolResultMaxChars > 0) {
++    prepared = truncateToolResultBlocks(prepared, config.summarizeToolResultMaxChars)
++  }
++  return prepared
++}
++
++/**
++ * Drop reasoning blocks from every assistant message except the last `keepTurns`
++ * turns of the region, so the summarizer prefill carries only the model's recent
++ * thinking. Output (text and tool calls) is untouched, and the real conversation
++ * keeps its full reasoning. An older turn's replay projection is dropped with its
++ * reasoning, because the reduced content no longer matches the stored block count
++ * and would otherwise fail replay validation as `INVALID_REPLAY_STATE`.
++ * @param messages - the replayed region to condense.
++ * @param keepTurns - assistant turns at the region tail whose reasoning is kept; `0` strips all.
++ * @returns a new message array with older reasoning (and its stale replay state) removed.
++ */
++function keepRecentReasoning(messages: readonly Message[], keepTurns: number): Message[] {
++  const assistantIndexes: number[] = []
++  messages.forEach((message, i) => {
++    if (message.role === 'assistant') assistantIndexes.push(i)
++  })
++  const keepFrom = Math.max(0, assistantIndexes.length - keepTurns)
++  const keep = new Set(assistantIndexes.slice(keepFrom))
++  return messages.map((message, i) => {
++    if (message.role !== 'assistant' || keep.has(i)) return message
++    const source = message.source
++    return {
++      ...message,
++      content: message.content.filter(block => block.type !== 'reasoning'),
++      // Reduced content no longer matches the stored replay projection; drop it so a
++      // model-produced turn is treated as foreign instead of failing replay validation.
++      source: source.kind === 'model'
++        ? { kind: 'model', provider: source.provider, model: source.model }
++        : source,
++    }
++  })
++}
++
++/** Cap each tool result's text at `maxChars`, so one verbose call cannot dominate the prefill. */
++function truncateToolResultBlocks(messages: readonly Message[], maxChars: number): Message[] {
++  return messages.map(message => ({
++    ...message,
++    content: message.content.map((block): ContentBlock => (
++      block.type === 'tool-result' ? { ...block, content: capToolResultContent(block.content, maxChars) } : block
++    )),
++  }))
++}
++
++/** Recursively cap tool-result text, including tool results nested inside tool results. */
++function capToolResultContent(content: readonly ContentBlock[], maxChars: number): ContentBlock[] {
++  return content.map((block): ContentBlock => (
++    block.type === 'tool-result' ? { ...block, content: capToolResultContent(block.content, maxChars) } : capBlockText(block, maxChars)
++  ))
++}
++
++/** Truncate an oversized text block; pass every other block through unchanged. */
++function capBlockText(block: ContentBlock, maxChars: number): ContentBlock {
++  if (block.type !== 'text' || block.text.length <= maxChars) return block
++  const kept = block.text.slice(0, maxChars)
++  const elided = block.text.length - maxChars
++  return { type: 'text', text: `${kept}\n… [${elided} more chars elided]` }
++}
++
+ /** Reject visual output and keep only text before synthesizing a user message. */
+ function summaryText(
+   blocks: readonly ContentBlock[],
+diff --git a/packages/compaction/compaction-basic/src/types.ts b/packages/compaction/compaction-basic/src/types.ts
+index 05fc354573..d5f24e2499 100644
+--- a/packages/compaction/compaction-basic/src/types.ts
++++ b/packages/compaction/compaction-basic/src/types.ts
+@@ -20,6 +20,12 @@ export interface CompactionPolicyConfig {
+   summarizationModel?: string
+   /** Provider generation cap for summarization. Defaults to `8192`. */
+   maxTokens?: number
++  /** Whether the summarizer replays image blocks as image content or reduces them to text placeholders. Defaults to `'strip'`. */
++  summarizeImages?: 'strip' | 'keep'
++  /** Assistant turns at the region tail whose reasoning is kept; older reasoning is stripped. `0` strips all. Defaults to `5`. */
++  summarizeReasoningKeepTurns?: number
++  /** Per-tool-result text cap in characters for the summarizer; larger results are elided. `0` disables. Defaults to `2000`. */
++  summarizeToolResultMaxChars?: number
+   /** Extra attempts after the first compaction when pressure remains above threshold. Defaults to `1`. */
+   compactionRetries?: number
+   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
+@@ -53,6 +59,9 @@ interface ResolvedPolicyFields {
+   readonly summarizationProvider: string
+   readonly summarizationModel: string
+   readonly maxTokens: number
++  readonly summarizeImages: 'strip' | 'keep'
++  readonly summarizeReasoningKeepTurns: number
++  readonly summarizeToolResultMaxChars: number
+   readonly compactionRetries: number
+   readonly maxOverflowRetries: number
+ }
+diff --git a/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts b/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts
+index 2cf07d3f70..6653cdc83e 100644
+--- a/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts
++++ b/packages/compaction/compaction-basic/tests/compaction-basic.spec.ts
+@@ -1,9 +1,10 @@
+ import { describe, expect, expectTypeOf, it, vi } from 'vitest'
+ import { Context } from '@deepseek-ai/cordis'
+-import { AttachmentId } from '@deepseek-ai/dsh-attachment'
++import { AttachmentId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
+ import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
+ import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
++import { summarizeWithLlm } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+ import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+ import { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+ import {
+@@ -12,7 +13,7 @@ import {
+   resolveTargetPolicy,
+ } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
+ import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
+-import LlmRuntime, { createUserMessage, CallId, CONTEXT_WINDOW_EXCEEDED_CODE, createToolResultMessage, LlmAdapter , createMessage } from '@deepseek-ai/dsh-llm'
++import LlmRuntime, { createUserMessage, CallId, CONTEXT_WINDOW_EXCEEDED_CODE, createToolResultMessage, LlmAdapter, createMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+ import type {
+   ContentBlock,
+   GenerateOptions,
+@@ -294,6 +295,9 @@ describe('compact configuration and defaults', () => {
+       summarizationProvider: '',
+       summarizationModel: '',
+       maxTokens: 8192,
++      summarizeImages: 'strip',
++      summarizeReasoningKeepTurns: 5,
++      summarizeToolResultMaxChars: 2000,
+       compactionRetries: 1,
+       maxOverflowRetries: 1,
+       modelPolicies: [],
+@@ -422,6 +426,9 @@ describe('compact configuration and defaults', () => {
+       [{ summarizationModel: MODEL }, /must be set together/],
+       [{ summarizationProvider: '' }, /must be set together/],
+       [{ summarizationModel: '' }, /must be set together/],
++      [{ summarizeImages: 'both' }, /summarizeImages must be 'strip' or 'keep'/],
++      [{ summarizeReasoningKeepTurns: -1 }, /summarizeReasoningKeepTurns/],
++      [{ summarizeToolResultMaxChars: -1 }, /summarizeToolResultMaxChars/],
+       [{ thresholdRatio: 0 }, /number in \(0, 1\]/],
+       [{ thresholdRatio: 1.1 }, /number in \(0, 1\]/],
+       [{ retainRatio: 0.9 }, /retainRatio \(0.9\) must be less than the resolved thresholdRatio \(0.8\)/],
+@@ -1120,6 +1127,16 @@ class ScriptedAdapter extends LlmAdapter {
+     super()
+   }
+ 
++  /** The one-shot summarizer always dispatches with reasoning off; allow it. */
++  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
++    return Promise.resolve({
++      provider,
++      id: model,
++      name: model,
++      reasoning: { efforts: [{ id: ReasoningEffortId('off'), name: 'Off' }] },
++    })
++  }
++
+   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+     this.lastOptions = options
+     for (const [index, block] of this.blocks.entries()) {
+@@ -1220,7 +1237,12 @@ describe('default one-shot summarizer', () => {
+   })
+ 
+   it('replays the conversation prefix and appends the instruction as the final message', async () => {
+-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
++    const { adapter, compact } = await summarizerHarness(
++      [{ type: 'text', text: 'summary' }],
++      undefined,
++      MODEL,
++      { auto: false, summarizeImages: 'keep' },
++    )
+     const tools = [{ name: 'do_thing', description: 'd', parameters: { type: 'object' } }]
+     const prefix: Message = createUserMessage({
+       content: [
+@@ -1878,3 +1900,289 @@ describe('automatic listener and loader composition', () => {
+     expect(await recover(ctx, agent(session, MODEL), overflow())).toBe(false)
+   })
+ })
++
++describe('summarizeWithLlm image handling', () => {
++  /** A context whose one-chunk ScriptedAdapter records the replayed messages it is sent. */
++  function capturingCtx(): { ctx: Context; adapter: ScriptedAdapter } {
++    const ctx = createContext()
++    const adapter = new ScriptedAdapter([{ type: 'text', text: 'checkpoint' }])
++    ctx.llm.registerAdapter(['img-provider'], adapter)
++    return { ctx, adapter }
++  }
++
++  /** A region with a named top-level image and a nameless image nested in a tool result. */
++  function imageInput(): SummarizationInput {
++    const named: ImageAttachmentRef = {
++      attachmentId: AttachmentId('img-1'),
++      mediaType: 'image/png',
++      bytes: 2048,
++      width: 1280,
++      height: 800,
++      name: 'screenshot.png',
++    }
++    const unnamed: ImageAttachmentRef = {
++      attachmentId: AttachmentId('img-2'),
++      mediaType: 'image/png',
++      bytes: 512,
++      width: 640,
++      height: 480,
++    }
++    return {
++      messages: [
++        createUserMessage({
++          content: [{ type: 'text', text: 'look at this' }, { type: 'image', attachment: named }],
++          source: { kind: 'user' },
++        }),
++        createToolResultMessage({
++          callId: CallId('call-1'),
++          content: [{ type: 'image', attachment: unnamed }],
++          isError: false,
++        }),
++      ],
++    }
++  }
++
++  it('reduces image blocks to text placeholders by default', async () => {
++    const { ctx, adapter } = capturingCtx()
++    const agent = { session: conversation(2), options: { provider: 'img-provider', model: 'img-model' } } as Agent
++    await summarizeWithLlm(
++      ctx,
++      {
++        summarizationProvider: 'img-provider', summarizationModel: 'img-model', maxTokens: 100,
++        summarizeImages: 'strip', summarizeReasoningKeepTurns: 5, summarizeToolResultMaxChars: 2000,
++      },
++      imageInput(),
++      agent,
++      SIGNAL,
++    )
++    const messages = adapter.lastOptions?.messages ?? []
++    const flat = messages.flatMap(m => m.content)
++    expect(flat.filter(block => block.type === 'image')).toHaveLength(0)
++    expect(summarizedText({ messages })).toContain('[image: screenshot.png 1280x800]')
++    const nested = flat.filter(block => block.type === 'tool-result')
++      .flatMap(block => block.type === 'tool-result' ? block.content : [])
++    expect(nested.filter(block => block.type === 'image')).toHaveLength(0)
++    expect(nested.some(block => block.type === 'text' && block.text.includes('[image: image/png 640x480]'))).toBe(true)
++  })
++
++  it('replays image blocks as image content when summarizeImages is keep', async () => {
++    const { ctx, adapter } = capturingCtx()
++    const agent = { session: conversation(2), options: { provider: 'img-provider', model: 'img-model' } } as Agent
++    await summarizeWithLlm(
++      ctx,
++      {
++        summarizationProvider: 'img-provider', summarizationModel: 'img-model', maxTokens: 100,
++        summarizeImages: 'keep', summarizeReasoningKeepTurns: 5, summarizeToolResultMaxChars: 2000,
++      },
++      imageInput(),
++      agent,
++      SIGNAL,
++    )
++    const flat = (adapter.lastOptions?.messages ?? []).flatMap(m => m.content)
++    expect(flat.filter(block => block.type === 'image')).toHaveLength(1)
++    const nested = flat.filter(block => block.type === 'tool-result')
++      .flatMap(block => block.type === 'tool-result' ? block.content : [])
++    expect(nested.filter(block => block.type === 'image')).toHaveLength(1)
++  })
++})
++
++describe('summarizeWithLlm reasoning and tool-result reduction', () => {
++  const CONFIG = {
++    summarizationProvider: 'sum-provider', summarizationModel: 'sum-model', maxTokens: 100,
++    summarizeImages: 'strip',
++  } as const
++
++  /** A context whose one-chunk ScriptedAdapter records the replayed messages it is sent. */
++  function capturingCtx(): { ctx: Context; adapter: ScriptedAdapter } {
++    const ctx = createContext()
++    const adapter = new ScriptedAdapter([{ type: 'text', text: 'checkpoint' }])
++    ctx.llm.registerAdapter(['sum-provider'], adapter)
++    return { ctx, adapter }
++  }
++
++  function agent(): Agent {
++    return {
++      session: conversation(2),
++      options: { provider: 'sum-provider', model: 'sum-model' },
++    } as Agent
++  }
++
++  /** One assistant turn carrying a private reasoning block and visible text. */
++  function assistantTurn(i: number): Message {
++    return createMessage({
++      role: 'assistant',
++      content: [
++        { type: 'reasoning', text: `thought ${i}` },
++        { type: 'text', text: `answer ${i}` },
++      ],
++      source: { kind: 'model', provider: 'sum-provider', model: 'sum-model' },
++    })
++  }
++
++  function replayedReasoning(adapter: ScriptedAdapter): string[] {
++    return (adapter.lastOptions?.messages ?? []).flatMap(m => m.content)
++      .filter((block): block is Extract<ContentBlock, { type: 'reasoning' }> => block.type === 'reasoning')
++      .map(block => block.text)
++  }
++
++  it('keeps reasoning only in the last keepTurns assistant turns and keeps the rest of each turn', async () => {
++    const { ctx, adapter } = capturingCtx()
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 2, summarizeToolResultMaxChars: 2000 },
++      { messages: [assistantTurn(1), assistantTurn(2), assistantTurn(3), assistantTurn(4)] },
++      agent(),
++      SIGNAL,
++    )
++    // Only the two most recent assistant turns retain their private reasoning.
++    expect(replayedReasoning(adapter)).toEqual(['thought 3', 'thought 4'])
++    // Stripping reasoning leaves the visible text of the older turns intact.
++    const text = summarizedText({ messages: adapter.lastOptions?.messages ?? [] })
++    expect(text).toContain('answer 1')
++    expect(text).toContain('answer 2')
++  })
++
++  it('strips all reasoning when keepTurns is zero', async () => {
++    const { ctx, adapter } = capturingCtx()
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 0, summarizeToolResultMaxChars: 2000 },
++      { messages: [assistantTurn(1), assistantTurn(2)] },
++      agent(),
++      SIGNAL,
++    )
++    expect(replayedReasoning(adapter)).toEqual([])
++    expect(summarizedText({ messages: adapter.lastOptions?.messages ?? [] })).toContain('answer 1')
++  })
++
++  it('elides oversized tool results to the cap and leaves short ones intact', async () => {
++    const { ctx, adapter } = capturingCtx()
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 5, summarizeToolResultMaxChars: 16 },
++      {
++        messages: [
++          createToolResultMessage({
++            callId: CallId('big'),
++            content: [{ type: 'text', text: 'x'.repeat(500) }],
++            isError: false,
++          }),
++          createToolResultMessage({
++            callId: CallId('small'),
++            content: [{ type: 'text', text: 'tiny' }],
++            isError: false,
++          }),
++        ],
++      },
++      agent(),
++      SIGNAL,
++    )
++    const toolResults = (adapter.lastOptions?.messages ?? []).flatMap(m => m.content)
++      .filter((block): block is Extract<ContentBlock, { type: 'tool-result' }> => block.type === 'tool-result')
++    const texts = toolResults.flatMap(block =>
++      block.content.filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text').map(b => b.text))
++    // The 500-char result is capped at 16 chars with an elision marker; the short result is untouched.
++    expect(texts.some(t => t.startsWith('x'.repeat(16)) && t.includes('484 more chars elided'))).toBe(true)
++    expect(texts).toContain('tiny')
++  })
++
++  it('leaves tool results untouched when the cap is zero', async () => {
++    const { ctx, adapter } = capturingCtx()
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 5, summarizeToolResultMaxChars: 0 },
++      {
++        messages: [
++          createToolResultMessage({
++            callId: CallId('big'),
++            content: [{ type: 'text', text: 'x'.repeat(500) }],
++            isError: false,
++          }),
++        ],
++      },
++      agent(),
++      SIGNAL,
++    )
++    const texts = summarizedText({ messages: adapter.lastOptions?.messages ?? [] })
++    expect(texts).toContain('x'.repeat(500))
++  })
++
++  it('caps tool-result text nested inside another tool result', async () => {
++    const { ctx, adapter } = capturingCtx()
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 5, summarizeToolResultMaxChars: 16 },
++      {
++        messages: [
++          createToolResultMessage({
++            callId: CallId('outer'),
++            content: [
++              { type: 'text', text: 'outer header' },
++              { type: 'tool-result', toolCallId: CallId('inner'), content: [{ type: 'text', text: 'y'.repeat(500) }], isError: false },
++            ],
++            isError: false,
++          }),
++        ],
++      },
++      agent(),
++      SIGNAL,
++    )
++    const flat = summarizedText({ messages: adapter.lastOptions?.messages ?? [] })
++    // The outer result keeps its header; the nested 500-char result is capped at 16 chars with the elision marker.
++    expect(flat).toContain('outer header')
++    expect(flat).toContain('484 more chars elided')
++  })
++
++  it('drops the stale replay state from an older assistant turn whose reasoning is stripped', async () => {
++    const { ctx, adapter } = capturingCtx()
++    const oldTurn = createMessage({
++      role: 'assistant',
++      content: [
++        { type: 'reasoning', text: 'old thought' },
++        { type: 'text', text: 'old answer' },
++      ],
++      source: { kind: 'model', provider: 'sum-provider', model: 'sum-model', replayState: { marker: 'stale' } },
++    })
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 1, summarizeToolResultMaxChars: 2000 },
++      { messages: [oldTurn, assistantTurn(1)] },
++      agent(),
++      SIGNAL,
++    )
++    const messages = adapter.lastOptions?.messages ?? []
++    const reasoning = messages.flatMap(m => m.content)
++      .filter((b): b is Extract<ContentBlock, { type: 'reasoning' }> => b.type === 'reasoning')
++      .map(b => b.text)
++    // The older turn's reasoning is stripped and its stale replay state is dropped; the recent turn keeps its reasoning.
++    expect(reasoning).toEqual(['thought 1'])
++    const oldSource = messages.find(m => m.content.some(b => b.type === 'text' && b.text === 'old answer'))?.source
++    expect(oldSource).toEqual({ kind: 'model', provider: 'sum-provider', model: 'sum-model' })
++  })
++
++  it('strips old reasoning from a non-model-source assistant turn while keeping its source', async () => {
++    const { ctx, adapter } = capturingCtx()
++    const foreignTurn = createMessage({
++      role: 'assistant',
++      content: [
++        { type: 'reasoning', text: 'foreign thought' },
++        { type: 'text', text: 'foreign answer' },
++      ],
++      source: { kind: 'tool', callId: CallId('foreign') },
++    })
++    await summarizeWithLlm(
++      ctx,
++      { ...CONFIG, summarizeReasoningKeepTurns: 1, summarizeToolResultMaxChars: 2000 },
++      { messages: [foreignTurn, assistantTurn(1)] },
++      agent(),
++      SIGNAL,
++    )
++    const messages = adapter.lastOptions?.messages ?? []
++    // The foreign (non-model-source) turn is old, so its reasoning is stripped while its source stays intact.
++    const reasoning = messages.flatMap(m => m.content)
++      .filter((b): b is Extract<ContentBlock, { type: 'reasoning' }> => b.type === 'reasoning')
++      .map(b => b.text)
++    expect(reasoning).toEqual(['thought 1'])
++    expect(messages.map(m => m.source)).toContainEqual({ kind: 'tool', callId: CallId('foreign') })
++  })
++})
+diff --git a/packages/compaction/compaction-basic/tests/compaction-loop-repro.spec.ts b/packages/compaction/compaction-basic/tests/compaction-loop-repro.spec.ts
+index 867d11c2a6..5188a0c7c8 100644
+--- a/packages/compaction/compaction-basic/tests/compaction-loop-repro.spec.ts
++++ b/packages/compaction/compaction-basic/tests/compaction-loop-repro.spec.ts
+@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
+ import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+ import { createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, resolveRetryPolicy , createMessage } from '@deepseek-ai/dsh-llm'
+ import type { ContentBlock, GenerateOptions, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk } from '@deepseek-ai/dsh-llm'
+-import { CallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
++import { CallId, LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+ import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+@@ -92,6 +92,8 @@ class OverflowRecoveryAdapter extends LlmAdapter {
+       id: model,
+       name: model,
+       context: { contextWindow: 128 },
++      // The one-shot summarizer always dispatches with reasoning off; allow it.
++      reasoning: { efforts: [{ id: ReasoningEffortId('off'), name: 'Off' }] },
+     })
+   }
+ 

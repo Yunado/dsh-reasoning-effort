@@ -1,0 +1,117 @@
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index 4884299f3..9f4caf46d 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -275,6 +275,14 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
+     return ((const common_reasoning_budget_ctx *)smpl->ctx)->state;
+ }
+ 
++int32_t common_reasoning_budget_get_consumed(const struct llama_sampler * smpl) {
++    if (!smpl) {
++        return 0;
++    }
++    const auto * ctx = (const common_reasoning_budget_ctx *)smpl->ctx;
++    return ctx->budget - ctx->remaining;
++}
++
+ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sampler * smpl) {
+     if (!smpl) {
+         return nullptr;
+diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
+index 1b89a04c4..8a0bed069 100644
+--- a/common/reasoning-budget.h
++++ b/common/reasoning-budget.h
+@@ -42,6 +42,8 @@ struct llama_sampler * common_reasoning_budget_init(
+         common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
+ 
+ common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
++// Number of tokens consumed in the current reasoning block; 0 when the sampler is null.
++int32_t common_reasoning_budget_get_consumed(const struct llama_sampler * smpl);
+ 
+ // The end sequence that transitioned the sampler to DONE, or nullptr if none
+ // was recorded. Cleared when a new start sequence re-arms the sampler.
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 06dea1e1c..8fd3c1d82 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -726,6 +726,10 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++const struct llama_sampler * common_sampler_reasoning_budget(struct common_sampler * gsmpl) {
++    return gsmpl ? gsmpl->rbudget : nullptr;
++}
++
+ // helpers
+ 
+ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
+diff --git a/common/sampling.h b/common/sampling.h
+index ced3c8364..e5c6e75e0 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -93,6 +93,9 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++// the sampler enforcing the per-request reasoning budget, or nullptr when none is active
++const struct llama_sampler * common_sampler_reasoning_budget(struct common_sampler * gsmpl);
++
+ // helpers
+ 
+ // access the internal list of current candidate tokens
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 1293c8640..ee43d623c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -12,6 +12,7 @@
+ #include "fit.h"
+ #include "llama.h"
+ #include "log.h"
++#include "reasoning-budget.h"
+ #include "sampling.h"
+ #include "speculative.h"
+ #include "mtmd.h"
+@@ -2061,6 +2062,9 @@ private:
+         res->n_decoded             = slot.stats.n_gen;
+         res->n_prompt_tokens       = slot.task->n_tokens();
+         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
++        if (auto * rbudget = common_sampler_reasoning_budget(slot.smpl.get())) {
++            res->n_reasoning_tokens = common_reasoning_budget_get_consumed(rbudget);
++        }
+         res->n_tokens_cached       = slot.prompt.n_tokens();
+         res->has_new_line          = slot.has_new_line;
+         res->stopping_word         = slot.stopping_word;
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 258cdcf8f..0de81cce0 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -365,12 +365,16 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
+ }
+ 
+ json server_task_result_cmpl_final::usage_json_oaicompat() {
+-    return json {
++    json usage = json {
+         {"completion_tokens", n_decoded},
+         {"prompt_tokens",     n_prompt_tokens},
+         {"total_tokens",      n_decoded + n_prompt_tokens},
+         {"prompt_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
+     };
++    if (n_reasoning_tokens > 0) {
++        usage["completion_tokens_details"] = json { {"reasoning_tokens", n_reasoning_tokens} };
++    }
++    return usage;
+ }
+ 
+ json server_task_result_cmpl_final::to_json_oaicompat() {
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 25ff01512..748f372af 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -331,6 +331,7 @@ struct server_task_result_cmpl_final : server_task_result {
+     int32_t n_decoded;
+     int32_t n_prompt_tokens;
+     int32_t n_prompt_tokens_cache;
++    int32_t n_reasoning_tokens = 0;
+     int32_t n_tokens_cached;
+     bool has_new_line;
+     std::string stopping_word;

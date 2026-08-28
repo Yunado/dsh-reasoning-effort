@@ -1,0 +1,27 @@
+diff --git a/packages/bundle/web-app/cordis.patch.yml b/packages/bundle/web-app/cordis.patch.yml
+index 61151bdc65..3acaead3a3 100644
+--- a/packages/bundle/web-app/cordis.patch.yml
++++ b/packages/bundle/web-app/cordis.patch.yml
+@@ -40,11 +40,22 @@
+     # once the web UI owns the choice per session.
+     mode: !!js process.env.DSH_TOOLS_MODE
+ 
++# Web fetch: base disables it (no fetch provider mounted, SSRF deferral).
++# This deployment opts in with the anonymous HTTP(S) provider — no API key;
++# on a local box the model picks URLs from search results.
++- id: tool-web
++  config:
++    fetch: true
++    searchTimeoutMs: 60000
++
+ # ── web-only host rows, the transport layer, and the browser roster ─────────
+ 
+ # `dsh.client` rows are the browser roster the modules node half scans into
+ # window.__DSH_BOOT__; the modules row is simultaneously a host row.
+ - insert:
++    - id: web-fetch-http
++      name: '@deepseek-ai/dsh-web-fetch-http'
++
+     - id: code-runtime
+       name: '@deepseek-ai/dsh-code-runtime-worker-thread'
+ 
