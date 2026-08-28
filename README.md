@@ -12,7 +12,6 @@
 
 ```sh
 git status          # 确认工作区干净（或先 stash）
-git apply 0001-compaction-summary-fix.diff
 git apply 0002-thinking-budget-chain.diff
 git apply 0003-reasoning-usage-passthrough.diff
 git apply 0004-web-fetch-optin.diff     # 可选：web fetch 部署开关
@@ -23,17 +22,12 @@ pnpm dsh web        # 起 Web UI，默认 http://127.0.0.1:3080
 
 ## 每个 patch 是什么
 
-### 0001 compaction 修复（8 文件，compaction-basic）
+### compaction 修复（不在此仓）
 
-问题：长会话压缩（compaction）时，摘要请求与 thinking 共用 maxTokens 帽（默认 8192），
-长会话 thinking 吃满帽 → `finish=max-tokens` → 压缩失败（"truncated at the token cap"）。
-
-修复：摘要请求 `reasoningEffort=off` + `prepareMessagesForSummary`（剥图片、只留近 5 轮
-reasoning、tool 结果截 2000 字）——砍输入 + 关 thinking，不收紧帽。
-
-上游状态：内容与 PR `deepseek-ai/deepseek-harness#3465` 一致（Yunado/deepseek-harness
-分支 `fix/compaction-local-model`，本 patch 与其仅差 git 头 6 字节）。想上游就从那个
-PR 接手迭代。
+在 PR `deepseek-ai/deepseek-harness#3465`（Yunado/deepseek-harness 分支
+`fix/compaction-local-model`）：摘要请求 `reasoningEffort=off` + 输入裁剪（剥图片、
+只留近 5 轮 reasoning、tool 结果截 2000 字），修复长会话 compaction 被 thinking
+吃满 maxTokens 失败（"truncated at the token cap"）的问题。需要就直接看那个 PR。
 
 ### 0002 thinking budget 全链（13 文件，核心）
 
@@ -93,11 +87,10 @@ sampler 访问器、结果结构体 `n_reasoning_tokens` 字段、`usage_json_oa
 ## 验证
 
 ```sh
-# 三个测试文件：service.spec 87/87（含 2 条新 budget 断言）、
-# model-select 含新增"budget 显示"用例、compaction 包 131/131
+# 两个测试文件：service.spec 87/87（含 2 条新 budget 断言）、
+# model-select 含新增"budget 显示"用例
 pnpm vitest run packages/llm/llm/tests/service.spec.ts \
-  packages/client/ui-model-selection/tests/model-select.client.spec.tsx \
-  packages/compaction/compaction-basic
+  packages/client/ui-model-selection/tests/model-select.client.spec.tsx
 
 # 或全量单测
 pnpm run test
@@ -112,7 +105,7 @@ pnpm run test
   keyless snapshot 测试（真实 runnable example 回放，package 单测不能替代）
 - PR 标签：一个 `kind/*` + 全部相关 `area/*`
 - commit/push 由人操作（repo 规矩：agent 未经逐次批准不得 push）
-- 建议顺序：0001 已有 PR #3465 → 先接手迭代；0002 最重（跨四层 + patchfile），上游可拆
+- 建议顺序：compaction 走 PR #3465（先接手迭代）；0002 最重（跨四层 + patchfile），上游可拆
   "服务层透传"与"pi-ai qwen 转发"两块；0003 一行，顺手搭车
 - 上游 0002 前建议先在 pi-ai 上游提 `thinkingBudgets` xhigh/max + 透传，消掉 patchfile
 
@@ -120,7 +113,6 @@ pnpm run test
 
 | 文件 | 大小 | 内容 |
 |---|---|---|
-| 0001-compaction-summary-fix.diff | 50.5KB | compaction 修复（= PR #3465） |
 | 0002-thinking-budget-chain.diff | 15.8KB | thinking budget 全链（13 文件） |
 | 0003-reasoning-usage-passthrough.diff | 584B | reasoningTokens 透传（1 行） |
 | 0004-web-fetch-optin.diff | 1KB | web fetch 部署开关（+11 行） |
