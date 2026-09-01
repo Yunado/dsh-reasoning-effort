@@ -1,20 +1,51 @@
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 659018f35d..da72ecaa78 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -113,6 +113,7 @@ External packages that a workspace package resolves at runtime. The tier covers
+ pnpm applies local patches to the following packages at install time, so shipped artifacts carry modified copies; each patch file is the complete record of the modification:
+ 
+ - `node-pty@1.2.0-beta.15` — [`patches/node-pty@1.2.0-beta.15.patch`](patches/node-pty@1.2.0-beta.15.patch)
++- `@earendil-works/pi-ai@0.84.2` — [`patches/@earendil-works__pi-ai@0.84.2.patch`](patches/@earendil-works__pi-ai@0.84.2.patch)
+ 
+ ## Official Claude Code platform payloads
+ 
+diff --git a/packages/bundle/web-app/cordis.patch.yml b/packages/bundle/web-app/cordis.patch.yml
+index 79c62a6e20..c14da59e18 100644
+--- a/packages/bundle/web-app/cordis.patch.yml
++++ b/packages/bundle/web-app/cordis.patch.yml
+@@ -36,6 +36,14 @@
+     # once the web UI owns the choice per session.
+     mode: !!js process.env.DSH_TOOLS_MODE
+ 
++# Web fetch: base mounts the anonymous provider but leaves the tool off
++# (per-agent presets opt in). This deployment opts in at profile level —
++# no API key; on a local box the model picks URLs from search results.
++- id: tool-web
++  config:
++    fetch: true
++    searchTimeoutMs: 60000
++
+ # ── web-only host rows, the transport layer, and the browser roster ─────────
+ 
+ # `dsh.client` rows are the browser roster the modules node half scans into
 diff --git a/packages/client/ui-model-selection/src/client/ModelSelect.tsx b/packages/client/ui-model-selection/src/client/ModelSelect.tsx
-index e53001da89..5759e212e3 100644
+index e910651e86..c4b91e6dc6 100644
 --- a/packages/client/ui-model-selection/src/client/ModelSelect.tsx
 +++ b/packages/client/ui-model-selection/src/client/ModelSelect.tsx
-@@ -36,6 +36,11 @@ interface EffortChoice {
-   description?: string
+@@ -35,6 +35,11 @@ interface EffortChoice {
+   label: string
  }
  
-+/** Drilled-in effort option label: the name plus the hard thinking budget in parentheses when reported. */
++/** Drilled-in effort option label: the bare name; hard thinking budgets stay out of the UI. */
 +function effortDisplayName(effort: ModelReasoningEffort): string {
-+  return effort.budgetTokens === undefined ? effort.name : `${effort.name} (${effort.budgetTokens})`
++  return effort.name
 +}
 +
  /**
   * Render the composer model seat.
   * @param props - owner share (locked) + injected face (shared directory
-@@ -82,6 +87,8 @@ export function ModelSelect(
+@@ -81,6 +86,8 @@ export function ModelSelect(
    const currentChoice = choices[selectedIndex]
    const reasoning = currentChoice?.model.reasoning
    const effectiveEffort = state.current?.reasoningEffort ?? reasoning?.defaultEffort
@@ -23,24 +54,24 @@ index e53001da89..5759e212e3 100644
    const effortLabel = reasoning === undefined
      ? undefined
      : effectiveEffort === undefined
-@@ -96,7 +103,7 @@ export function ModelSelect(
+@@ -95,7 +102,7 @@ export function ModelSelect(
        ...reasoning.efforts.map((effort: ModelReasoningEffort) => ({
          key: `effort:${effort.id}`,
          effort: effort.id,
 -        label: effort.name,
 +        label: effortDisplayName(effort),
-         ...effort.description === undefined ? {} : { description: effort.description },
        })),
      ], [reasoning, t])
+   const busy = state.status === 'selecting'
 diff --git a/packages/client/ui-model-selection/tests/model-select.client.spec.tsx b/packages/client/ui-model-selection/tests/model-select.client.spec.tsx
-index ea9c2f7abb..014507e584 100644
+index f30c3f7f3e..02f97f9463 100644
 --- a/packages/client/ui-model-selection/tests/model-select.client.spec.tsx
 +++ b/packages/client/ui-model-selection/tests/model-select.client.spec.tsx
-@@ -82,6 +82,48 @@ describe('ModelSelect reasoning effort', () => {
+@@ -88,6 +88,48 @@ describe('ModelSelect reasoning effort', () => {
      })
    })
  
-+  it('keeps the trigger and level-one row bare and shows the budget only in the drilled-in list', () => {
++  it('keeps the trigger and both menu levels bare, without budget figures', () => {
 +    const directory = createSnapshotStore(state({
 +      groups: [{
 +        id: 'provider',
@@ -50,8 +81,8 @@ index ea9c2f7abb..014507e584 100644
 +          name: 'Model',
 +          reasoning: {
 +            efforts: [
-+              { id: 'low', name: 'Low', budgetTokens: 4096 },
-+              { id: 'medium', name: 'Medium', budgetTokens: 8192 },
++              { id: 'low', name: 'Low' },
++              { id: 'medium', name: 'Medium' },
 +            ],
 +            defaultEffort: 'medium',
 +          },
@@ -79,53 +110,14 @@ index ea9c2f7abb..014507e584 100644
 +
 +    fireEvent.click(levelOne)
 +    expect(screen.getAllByRole('menuitemradio').map(item => item.textContent))
-+      .toEqual(['Low (4096)', 'Medium (8192)'])
++      .toEqual(['Low', 'Medium'])
 +  })
 +
    it('offers provider default only when the adapter does not configure a model default', () => {
      const directory = createSnapshotStore(state({
        groups: [{
-diff --git a/packages/host/apiproxy/src/api-proxy.ts b/packages/host/apiproxy/src/api-proxy.ts
-index ba354e1173..3c1f747cfd 100644
---- a/packages/host/apiproxy/src/api-proxy.ts
-+++ b/packages/host/apiproxy/src/api-proxy.ts
-@@ -284,6 +284,9 @@ async function buildModelCatalog(ctx: Context): Promise<{
-               ...effort.description === undefined
-                 ? {}
-                 : { description: effort.description },
-+              ...effort.budgetTokens === undefined
-+                ? {}
-+                : { budgetTokens: effort.budgetTokens },
-             })),
-             ...resolved.reasoning.defaultEffort === undefined
-               ? {}
-diff --git a/packages/host/apiproxy/src/api/sessions.schema.ts b/packages/host/apiproxy/src/api/sessions.schema.ts
-index c415015776..aa7b8e379c 100644
---- a/packages/host/apiproxy/src/api/sessions.schema.ts
-+++ b/packages/host/apiproxy/src/api/sessions.schema.ts
-@@ -157,6 +157,7 @@ export const modelReasoningEffortSchema = z.object({
-   id: z.string().min(1),
-   name: z.string().min(1),
-   description: z.string().optional(),
-+  budgetTokens: z.number().int().positive().optional(),
- }) satisfies z.ZodType<Wire<ModelReasoningEffort>>
- 
- /** Exact-model reasoning metadata. */
-diff --git a/packages/host/apiproxy/src/api/sessions.ts b/packages/host/apiproxy/src/api/sessions.ts
-index 6b5fadf248..e99911d0f9 100644
---- a/packages/host/apiproxy/src/api/sessions.ts
-+++ b/packages/host/apiproxy/src/api/sessions.ts
-@@ -110,6 +110,8 @@ export interface ModelReasoningEffort {
-   name: string
-   /** Optional adapter-supplied description. */
-   description?: string
-+  /** Adapter-configured hard thinking-token cap for this effort, when one is set. */
-+  budgetTokens?: number
- }
- 
- /** Selectable reasoning metadata for one exact model route. */
 diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts
-index f06b27a1ea..e8ffef234a 100644
+index e20b8e0072..2d6a8516c7 100644
 --- a/packages/llm/llm-pi-ai/src/adapter.ts
 +++ b/packages/llm/llm-pi-ai/src/adapter.ts
 @@ -36,6 +36,7 @@ import type {
@@ -136,7 +128,7 @@ index f06b27a1ea..e8ffef234a 100644
    ThinkingLevel,
  } from '@earendil-works/pi-ai'
  import {
-@@ -179,11 +180,13 @@ function resolveReasoningLevel(
+@@ -182,11 +183,13 @@ function resolveReasoningLevel(
   * provider's default.
   * @param model - the resolved model descriptor.
   * @param defaultLevel - the profile's configured effort, already validated.
@@ -150,7 +142,7 @@ index f06b27a1ea..e8ffef234a 100644
  ): Pick<LlmResolvedModelInfo, 'reasoning'> | Record<string, never> {
    if (!model.reasoning) return {}
    const levels = getSupportedThinkingLevels(model)
-@@ -192,6 +195,11 @@ function reasoningInfo(
+@@ -195,6 +198,11 @@ function reasoningInfo(
        efforts: levels.map(level => ({
          id: ReasoningEffortId(level),
          name: `${level.charAt(0).toUpperCase()}${level.slice(1)}`,
@@ -162,7 +154,7 @@ index f06b27a1ea..e8ffef234a 100644
        })),
        ...defaultLevel === undefined ? {} : { defaultEffort: ReasoningEffortId(defaultLevel) },
      },
-@@ -303,7 +311,7 @@ export class PiAiAdapter extends LlmAdapter {
+@@ -306,7 +314,7 @@ export class PiAiAdapter extends LlmAdapter {
        inputModalities: [...resolvedModel.input],
        context: { contextWindow: resolvedModel.contextWindow },
        ...configuredMaxTokens === undefined ? {} : { defaultMaxTokens: configuredMaxTokens },
@@ -172,10 +164,10 @@ index f06b27a1ea..e8ffef234a 100644
    }
  
 diff --git a/packages/llm/llm-pi-ai/src/config.ts b/packages/llm/llm-pi-ai/src/config.ts
-index 5fdcc2cdb2..6f38b6edcc 100644
+index e5a7e608b9..e47ff7e4d7 100644
 --- a/packages/llm/llm-pi-ai/src/config.ts
 +++ b/packages/llm/llm-pi-ai/src/config.ts
-@@ -224,6 +224,8 @@ const thinkingBudgets = z.object({
+@@ -227,6 +227,8 @@ const thinkingBudgets = z.object({
    low: z.number(),
    medium: z.number(),
    high: z.number(),
@@ -184,11 +176,23 @@ index 5fdcc2cdb2..6f38b6edcc 100644
  })
  
  /**
+diff --git a/packages/llm/llm-pi-ai/src/stream.ts b/packages/llm/llm-pi-ai/src/stream.ts
+index 203e639052..52c5cba2ea 100644
+--- a/packages/llm/llm-pi-ai/src/stream.ts
++++ b/packages/llm/llm-pi-ai/src/stream.ts
+@@ -28,6 +28,7 @@ export function mapUsage(usage: PiUsage): TokenUsage {
+     totalTokens: usage.totalTokens,
+     ...usage.cacheRead > 0 ? { cacheReadTokens: usage.cacheRead } : {},
+     ...usage.cacheWrite > 0 ? { cacheWriteTokens: usage.cacheWrite } : {},
++    ...(usage.reasoning !== undefined && usage.reasoning > 0 ? { reasoningTokens: usage.reasoning } : {}),
+   }
+ }
+ 
 diff --git a/packages/llm/llm/src/index.ts b/packages/llm/llm/src/index.ts
-index 82b64bf4ce..97c3d8f284 100644
+index cdecc4c96e..24ff294f80 100644
 --- a/packages/llm/llm/src/index.ts
 +++ b/packages/llm/llm/src/index.ts
-@@ -724,6 +724,8 @@ export class LlmRuntime extends Service {
+@@ -790,6 +790,8 @@ export class LlmRuntime extends TypertRemoteService {
          || typeof effort.name !== 'string'
          || effort.name.length === 0
          || (effort.description !== undefined && typeof effort.description !== 'string')
@@ -197,7 +201,7 @@ index 82b64bf4ce..97c3d8f284 100644
          || seen.has(effort.id)
        ) {
          throw new LlmError(
-@@ -736,6 +738,7 @@ export class LlmRuntime extends Service {
+@@ -802,6 +804,7 @@ export class LlmRuntime extends TypertRemoteService {
          id: effort.id,
          name: effort.name,
          ...effort.description === undefined ? {} : { description: effort.description },
@@ -206,10 +210,10 @@ index 82b64bf4ce..97c3d8f284 100644
      })
      if (reasoning.defaultEffort !== undefined && !seen.has(reasoning.defaultEffort)) {
 diff --git a/packages/llm/llm/src/types.ts b/packages/llm/llm/src/types.ts
-index 8c5be187dd..b54371e537 100644
+index 4303538892..01f75fa9df 100644
 --- a/packages/llm/llm/src/types.ts
 +++ b/packages/llm/llm/src/types.ts
-@@ -257,6 +257,8 @@ export interface LlmReasoningEffortInfo {
+@@ -309,6 +309,8 @@ export interface LlmReasoningEffortInfo {
    name: string
    /** Optional user-facing distinction from otherwise similar efforts. */
    description?: string
@@ -219,10 +223,10 @@ index 8c5be187dd..b54371e537 100644
  
  /** Selectable reasoning efforts for one exact provider/model route. */
 diff --git a/packages/llm/llm/tests/service.spec.ts b/packages/llm/llm/tests/service.spec.ts
-index 4c624fa862..6516c0385e 100644
+index 47309daea1..1648982eb6 100644
 --- a/packages/llm/llm/tests/service.spec.ts
 +++ b/packages/llm/llm/tests/service.spec.ts
-@@ -624,7 +624,7 @@ describe('LlmRuntime', () => {
+@@ -631,7 +631,7 @@ describe('LlmRuntime', () => {
      const source = {
        efforts: [
          { id: ReasoningEffortId('standard'), name: 'Standard' },
@@ -231,7 +235,7 @@ index 4c624fa862..6516c0385e 100644
        ],
        defaultEffort: ReasoningEffortId('standard'),
      }
-@@ -704,6 +704,8 @@ describe('LlmRuntime', () => {
+@@ -711,6 +711,8 @@ describe('LlmRuntime', () => {
      [{ efforts: [{ id: '', name: 'Empty' }] }, 'empty id'],
      [{ efforts: [{ id: 'valid', name: '' }] }, 'empty name'],
      [{ efforts: [{ id: 'valid', name: 'Valid', description: 1 }] }, 'non-string description'],
@@ -240,48 +244,42 @@ index 4c624fa862..6516c0385e 100644
      [{ efforts: [{ id: 'same', name: 'One' }, { id: 'same', name: 'Two' }] }, 'duplicate id'],
      [{ efforts: [{ id: 'valid', name: 'Valid' }], defaultEffort: 'other' }, 'unknown default'],
    ] as const)('rejects invalid model reasoning metadata (%s: %s)', async (metadata, _label) => {
-diff --git a/patches/@earendil-works__pi-ai@0.82.1.patch b/patches/@earendil-works__pi-ai@0.82.1.patch
+diff --git a/patches/@earendil-works__pi-ai@0.84.2.patch b/patches/@earendil-works__pi-ai@0.84.2.patch
 new file mode 100644
-index 0000000000..887c021aa3
+index 0000000000..f9203c0fc7
 --- /dev/null
-+++ b/patches/@earendil-works__pi-ai@0.82.1.patch
-@@ -0,0 +1,63 @@
++++ b/patches/@earendil-works__pi-ai@0.84.2.patch
+@@ -0,0 +1,72 @@
 +diff --git a/dist/api/openai-completions.js b/dist/api/openai-completions.js
-+index ed81baa3860fa20cf9d38885f9dd4b6b2f639045..12c0a3afc1aa15c5f02c0ea5a12e46978d5a98d8 100644
++index c5a9f5d..94ebfb6 100644
 +--- a/dist/api/openai-completions.js
 ++++ b/dist/api/openai-completions.js
-+@@ -474,6 +474,10 @@ export const streamSimple = (model, context, options) => {
-+         ...base,
-+         reasoningEffort,
-+         toolChoice,
-++        // DSH patch: buildBaseOptions drops per-level thinking budgets, so
-++        // carry them through to the compat dispatch; the qwen path forwards
-++        // the selected level's budget to llama.cpp as reasoning_budget_tokens.
-++        thinkingBudgets: options?.thinkingBudgets,
-+     });
-+ };
-+ function createClient(model, context, apiKey, optionsHeaders, sessionId, compat = getCompat(model)) {
-+@@ -569,7 +573,33 @@ function buildParams(model, context, options, compat = getCompat(model), cacheRe
++@@ -573,13 +573,36 @@ function buildParams(model, context, options, compat = getCompat(model), cacheRe
 +         }
 +     }
 +     else if (compat.thinkingFormat === "qwen" && model.reasoning) {
 +-        params.enable_thinking = !!options?.reasoningEffort;
++-        if (options?.reasoningEffort && compat.supportsReasoningEffort) {
 ++        // DSH fix: this llama.cpp build reads the per-request thinking toggle
 ++        // only from chat_template_kwargs (top-level enable_thinking is ignored,
 ++        // and --reasoning on otherwise forces thinking on). Send it there so
 ++        // GUI "off" actually disables thinking and each level re-enables it.
 ++        const qwenKwargs = { enable_thinking: !!options?.reasoningEffort };
-++        // DSH patch: forward the selected level's soft reasoning_effort to the
-++        // froggeric v22.1 template (chat_template_kwargs.reasoning_effort),
-++        // which injects its per-level steering instruction. The zai pattern:
-++        // map through the model's thinkingLevelMap so a level spelled for the
-++        // wire (e.g. "xhigh") reaches the template verbatim.
 ++        if (options?.reasoningEffort) {
-++            const qwenEffort = model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
-++            if (typeof qwenEffort === "string") {
-++                qwenKwargs.reasoning_effort = qwenEffort;
-++            }
-++        }
++             const effort = model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
++             if (typeof effort === "string") {
++-                params.reasoning_effort = effort;
+++                if (compat.supportsReasoningEffort) {
+++                    // DSH patch: OpenAI-dialect endpoint (e.g. NInfer serve):
+++                    // effort travels as the top-level reasoning_effort body
+++                    // field; its chat_template_kwargs whitelist rejects any
+++                    // key but preserve_thinking/enable_thinking.
+++                    params.reasoning_effort = effort;
+++                } else {
+++                    qwenKwargs.reasoning_effort = effort;
+++                }
++             }
++         }
 ++        params.chat_template_kwargs = qwenKwargs;
 ++        // DSH patch: forward the selected level's hard thinking budget to a
 ++        // llama.cpp server as the top-level reasoning_budget_tokens body field
@@ -296,11 +294,26 @@ index 0000000000..887c021aa3
 +     }
 +     else if (compat.thinkingFormat === "qwen-chat-template" && model.reasoning) {
 +         params.chat_template_kwargs = {
++@@ -922,6 +945,14 @@ export function convertMessages(model, context, compat, options) {
++                     if (signature && signature.length > 0) {
++                         assistantMsg[signature] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
++                     }
+++                    else {
+++                        // DSH patch (#1198 hardening): signature-less thinking blocks were
+++                        // silently dropped here, so the requiresReasoningContentOnAssistantMessages
+++                        // fallback below then sent an empty reasoning_content; upstream providers
+++                        // that require the round-trip degrade silently and start routing thinking
+++                        // into plain content. Default to the standard OpenAI field instead.
+++                        assistantMsg.reasoning_content = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
+++                    }
++                 }
++             }
++             else if (assistantText.length > 0) {
 +diff --git a/dist/types.d.ts b/dist/types.d.ts
-+index 0a1b76919766126f1c8c4a306b24e8096a5e02d0..701950fc461215ae530013fe8f29e6e660e61583 100644
++index 77b46da..7a8cfe0 100644
 +--- a/dist/types.d.ts
 ++++ b/dist/types.d.ts
-+@@ -32,6 +32,8 @@ export interface ThinkingBudgets {
++@@ -33,6 +33,8 @@ export interface ThinkingBudgets {
 +     low?: number;
 +     medium?: number;
 +     high?: number;
@@ -310,42 +323,43 @@ index 0000000000..887c021aa3
 + export type CacheRetention = "none" | "short" | "long";
 + export type Transport = "sse" | "websocket" | "websocket-cached" | "auto";
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 737a21eea6..cff086ef5c 100644
+index 51de950c3e..7801776585 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -9,6 +9,7 @@ overrides:
    '@deepseek-ai/schemastery': link:vendor/schemastery
  
  patchedDependencies:
-+  '@earendil-works/pi-ai@0.82.1': ae509fb5ffa0dab75f79ed9ace06a367fdbcac149125df2bd397202202580be4
++  '@earendil-works/pi-ai@0.84.2': 0fb57d0e37ee1a326af545a8f00dfd0ecee1d91f4acf4105ec3e8e202a150b3a
    node-pty@1.2.0-beta.15: b40ae545608897914bd25fb009c97eeac478c34e8a910298ddcb01b746534bb0
  
  importers:
-@@ -5539,7 +5540,7 @@ importers:
+@@ -6484,7 +6485,7 @@ importers:
          version: link:../../../vendor/schemastery
        '@earendil-works/pi-ai':
-         specifier: ^0.82.1
--        version: 0.82.1(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)
-+        version: 0.82.1(patch_hash=ae509fb5ffa0dab75f79ed9ace06a367fdbcac149125df2bd397202202580be4)(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)
+         specifier: ^0.84.2
+-        version: 0.84.2(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)
++        version: 0.84.2(patch_hash=0fb57d0e37ee1a326af545a8f00dfd0ecee1d91f4acf4105ec3e8e202a150b3a)(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)
      devDependencies:
        '@deepseek-ai/cordis':
          specifier: workspace:^
-@@ -15342,7 +15343,7 @@ snapshots:
+@@ -17156,7 +17157,7 @@ snapshots:
      transitivePeerDependencies:
        - '@algolia/client-search'
  
--  '@earendil-works/pi-ai@0.82.1(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)':
-+  '@earendil-works/pi-ai@0.82.1(patch_hash=ae509fb5ffa0dab75f79ed9ace06a367fdbcac149125df2bd397202202580be4)(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)':
+-  '@earendil-works/pi-ai@0.84.2(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)':
++  '@earendil-works/pi-ai@0.84.2(patch_hash=0fb57d0e37ee1a326af545a8f00dfd0ecee1d91f4acf4105ec3e8e202a150b3a)(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(ws@8.21.0)(zod@4.4.3)':
      dependencies:
        '@anthropic-ai/sdk': 0.91.1(zod@4.4.3)
        '@aws-sdk/client-bedrock-runtime': 3.1048.0
 diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
-index ec6cfd3af9..54c79b2764 100644
+index 17f76800d4..0c2cec8bea 100644
 --- a/pnpm-workspace.yaml
 +++ b/pnpm-workspace.yaml
-@@ -69,4 +69,5 @@ minimumReleaseAgeExclude:
-   - node-addon-require-builtin@0.1.4
+@@ -76,3 +76,6 @@ minimumReleaseAgeExclude:
  
  patchedDependencies:
-+  '@earendil-works/pi-ai@0.82.1': patches/@earendil-works__pi-ai@0.82.1.patch
    node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
++  # Local DSH hardening for pi-ai: thinking-budgets passthrough, qwen thinking
++  # dialect switch + hard budget, #1198 reasoning_content round-trip.
++  '@earendil-works/pi-ai@0.84.2': patches/@earendil-works__pi-ai@0.84.2.patch
